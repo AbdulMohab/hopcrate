@@ -1,0 +1,48 @@
+// The live tracking view: the same city and van, on the customer's own route.
+import * as THREE from 'three';
+import * as B from './build.js';
+import { path } from './path.js';
+import { COLS, PITCH, ROWS } from '../lib/city';
+
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x)), mix = (a, b, k) => a + (b - a) * k, PI = Math.PI;
+/** `state` is written by the page: { k: 0..1, status, view: 'van' | 'all' }. Returns a function that stops everything. */
+export function mountTrack(host, cells, state) {
+  const stop = new AbortController(), sig = { signal: stop.signal }, calm = matchMedia('(prefers-reduced-motion: reduce)').matches, canvas = document.createElement('canvas'); let renderer, raf = 0, seen = true;
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' }); // throws when there is no 3D: the page then keeps its flat map
+  const end = () => { stop.abort(); io?.disconnect(); ro?.disconnect(); cancelAnimationFrame(raf); renderer.dispose(); renderer.forceContextLoss(); canvas.remove(); }; let io, ro;
+  Promise.all(['800 expanded 40px Archivo', '700 expanded 40px Archivo', '600 40px Figtree'].map((f) => document.fonts.load(f))).then(async () => {
+    if (stop.signal.aborted) return; host.append(canvas);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap;
+    const scene = new THREE.Scene(), cam = new THREE.PerspectiveCamera(30, 1, 1, 700), sky = new THREE.Color('#CBD8E0'); scene.background = sky; scene.fog = new THREE.Fog(sky, 90, 320); scene.environment = B.studio(renderer); scene.environmentIntensity = .5; await B.rest();
+    const sun = new THREE.DirectionalLight('#FFF1DC', 2.7); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); sun.shadow.bias = -.0004; scene.add(sun, sun.target);
+    const road = path(cells), near = road.even.filter((_, i) => i % 4 === 0), first = road.even[0].clone().sub(road.even[8]).normalize(), grid = { pitch: PITCH, x0: -3, x1: COLS + 3, z0: -7, z1: ROWS - 1 }, a = road.even[0], z = road.even.at(-1);
+    for (let i = 1; i < 14; i++) near.push(road.even[0].clone().addScaledVector(first, i * 2.4)); // the camera starts behind the pickup, so keep that street open too
+    const off = () => stop.signal.aborted, town = await B.city({ ...grid, skip: (i, j) => ((i * 7 + j * 13 + 90) % 11 === 0 ? 'park' : ''), low: (x, y) => near.some((q) => Math.hypot(q.x - x, q.z - y) < 8.6) ? 1 : near.some((q) => Math.hypot(q.x - x, q.z - y) < 15) ? 3 : 6, order: (x, y) => clamp(Math.hypot(x - a.x, y - a.z) / 150) }, off); if (off()) return; const streets = B.roads(grid); streets.userData.fade(1); scene.add(town, streets); await B.rest();
+    const thin = [B.ribbon(road.even, .5, B.C.ink, .05), B.ribbon(road.even, .5, B.C.orange, .08)], thick = [B.ribbon(road.even, 2, B.C.ink, .1), B.ribbon(road.even, 2, B.C.orange, .14)], pinA = B.pin(B.C.ink), pinB = B.pin(B.C.orange), bike = state.bike, van = bike ? B.rider() : B.van(), box = B.parcel(), bang = B.confetti(90); scene.add(...thin, ...thick, pinA, pinB, van, box, bang); box.userData.pose([1, 1, 1, 1], 1, 1); await renderer.compileAsync(scene, cam); if (off()) return;
+    const box3 = new THREE.Box3().setFromPoints(road.even), mid = box3.getCenter(new THREE.Vector3()), size = box3.getSize(new THREE.Vector3());
+    let w = 1, h = 1, wide = true; const fit = () => { w = host.clientWidth; h = host.clientHeight; if (!w || !h) return; wide = innerWidth > 820; renderer.setPixelRatio(Math.min(devicePixelRatio, 1.6)); renderer.setSize(w, h, false); cam.aspect = w / h; }; ro = new ResizeObserver(fit); ro.observe(host); fit(); io = new IntersectionObserver(([e]) => { seen = e.isIntersecting; }); io.observe(host);
+    const cur = new THREE.Vector3(), nxt = new THREE.Vector3(), v = new THREE.Vector3(), target = a.clone(), side = new THREE.Vector3(); let turn = null, own = 0, d = 46, el = 38, time = 0, prev = performance.now(), grow = calm ? 1 : 0, s = null, vis = 0, gone = 0, last = state.status;
+    let drag = null; canvas.style.touchAction = 'pan-y'; canvas.addEventListener('pointerdown', (e) => { drag = [e.clientX, own]; canvas.setPointerCapture(e.pointerId); }, sig); canvas.addEventListener('pointermove', (e) => { if (drag) own = drag[1] - (e.clientX - drag[0]) * .35; }, sig); ['pointerup', 'pointercancel'].forEach((n) => canvas.addEventListener(n, () => { drag = null; }, sig));
+    const IN = 2.4, OUT = 2.6, span = Math.max(1, road.L - IN - OUT); // the van stops just short of each address
+    const frame = (now) => {
+      raf = requestAnimationFrame(frame); const dt = Math.min(.05, Math.max(0, (now - prev) / 1000)); prev = now; if (!seen || document.hidden || !w) return; time += dt;
+      const st = state.status, goal = IN + span * state.k, ease = (r) => 1 - Math.exp(-dt * r); if (s == null) s = goal; const before = s; s = Math.abs(goal - s) > 40 && !calm ? mix(s, goal, ease(1.4)) : calm ? goal : mix(s, goal, ease(4));
+      grow = Math.min(1, grow + dt * .55); town.userData.grow.value = grow; road.at(s, cur); road.at(Math.min(road.L, s + 1.4), nxt); road.at(Math.max(0, s - 1.4), v); van.position.copy(cur); const face = Math.atan2(-(nxt.z - v.z), nxt.x - v.x); van.rotation.y = face; van.visible = st !== 'cancelled';
+      const home2 = (x) => x === 'delivered'; const speed = Math.abs(s - before) / Math.max(dt, .001), u = van.userData; u.wheels.forEach((q) => { q.rotation.z = -s / .42; }); if (bike) u.live(calm ? 0 : time, speed > .5 ? 1 : 0, home2(st) && gone > .9 && gone < 4 && !calm ? 1 : 0); else { u.body.position.y = calm ? 0 : Math.sin(time * (speed > .5 ? 19 : 9)) * (speed > .5 ? .012 : .005); u.ears.forEach((q, i) => { q.rotation.x = (i ? -1 : 1) * (.38 + (calm ? 0 : Math.sin(time * 3 + i) * .06)); }); }
+      // the parcel waits at pickup, rides inside, then waits at the door
+      if (st !== last) { last = st; gone = 0; } gone += dt; const waiting = st === 'booked', home = st === 'delivered', load = st === 'collected' ? clamp(gone / .8) : 1, drop = home ? clamp(gone / .9) : 0;
+      side.set(Math.sin(face), 0, Math.cos(face)); const back = new THREE.Vector3(-Math.cos(face), 0, Math.sin(face)), kerb = cur.clone().addScaledVector(back, .5).addScaledVector(side, 1.75), rear = bike ? cur.clone().addScaledVector(back, 1.38).setY(1.54) : cur.clone().addScaledVector(back, 1.7).setY(.75), riding = bike && !waiting && !home && load >= 1; box.visible = st !== 'cancelled' && (waiting || home || load < 1 || bike); box.scale.setScalar(bike ? mix(.66, .95, waiting ? 1 : home ? drop : 1 - load) : .95); box.rotation.y = face + (riding ? 0 : .5);
+      if (waiting) { box.position.copy(kerb).setY(calm ? 0 : Math.abs(Math.sin(time * 2.4)) * .45); } else if (home) { box.position.lerpVectors(rear, kerb, drop); box.position.y = mix(rear.y, 0, drop) + Math.sin(drop * PI) * 1.6; } else { box.position.lerpVectors(kerb, rear, load); box.position.y = mix(0, rear.y, load) + Math.sin(load * PI) * 1.4; }
+      const open = waiting ? 1 : home ? clamp(gone * 3) * (1 - clamp(gone - 2)) : st === 'collected' ? 1 - clamp((gone - .7) * 2) : 0; u.doors?.forEach((q, i) => { q.rotation.y = (i ? 1 : -1) * open * 2; }); bang.position.copy(box.position); bang.scale.setScalar(1.5); bang.userData.at(home && !calm ? clamp((gone - .8) / 2.2) : 0);
+      [thin, thick].forEach(([a, b], i) => { a.visible = b.visible = i ? vis > .4 : vis <= .4; a.userData.show(1); b.userData.show(s / road.L); }); const all = state.view === 'all'; vis = mix(vis, all ? 1 : 0, ease(3.2)); town.scale.y = mix(1, .3, vis);
+      pinA.position.copy(a); pinB.position.copy(z); const ps = mix(.55, 3, vis), bob = calm ? 0 : Math.sin(time * 2.2) * .25; pinA.visible = vis > .3; pinA.scale.setScalar(ps * .8); pinB.scale.setScalar(ps); pinA.position.y = .2; pinB.position.y = .4 + bob; const big = mix(1, 3, vis); van.scale.setScalar(big); if (riding) { box.scale.setScalar(.66 * big); box.position.copy(cur).addScaledVector(back, 1.38 * big).setY(1.54 * big); } else box.scale.multiplyScalar(big);
+      const share = wide ? .6 : .82, need = Math.max((size.x + 22) / (.536 * cam.aspect * share), (size.z + 30) / (.536 * .74)); v.copy(home || waiting ? kerb : cur).setY(1).lerp(mid, vis); if (target.distanceTo(v) > 60 && !vis) target.copy(v); target.lerp(v, ease(5));
+      const D = mix(home || waiting ? 15 : 24, need, vis) * (wide ? 1 : mix(1.15, 1, vis)), E = mix(home || waiting ? 27 : 34, 72, vis); d = mix(d, D, ease(2.4)); el = mix(el, E, ease(2.4)); const want = Math.atan2(back.x, back.z) * 180 / PI + (home || waiting ? -24 : 11); if (turn == null) turn = want; turn += ((want - turn + 540) % 360 - 180) * ease(1.6); const az = ((((turn + 540) % 360) - 180) * (1 - vis) + own) * PI / 180, r = el * PI / 180;
+      cam.position.set(target.x + Math.sin(az) * Math.cos(r) * d, target.y + Math.sin(r) * d, target.z + Math.cos(az) * Math.cos(r) * d); cam.lookAt(target); cam.near = Math.max(1, d * .1); cam.far = d * 5 + 200; scene.fog.near = d * 2; scene.fog.far = d * 5; cam.setViewOffset(w, h, wide ? -.16 * w : 0, wide ? 0 : h * .04, w, h);
+      const q = clamp(d * .62, 12, 95), sc = sun.shadow.camera; sun.target.position.copy(target); sun.position.set(target.x - q * .85, q * 1.5, target.z + q * .75); if (Math.abs(sc.right - q) > .05) { sc.left = sc.bottom = -q; sc.right = sc.top = q; sc.near = .1; sc.far = q * 5; sc.updateProjectionMatrix(); sun.shadow.normalBias = .02 + q * .0012; }
+      renderer.render(scene, cam); if (!host.dataset.on) host.dataset.on = '1';
+    };
+    raf = requestAnimationFrame(frame);
+  }).catch((e) => console.error('3D tracking did not start', e));
+  return end;
+}
